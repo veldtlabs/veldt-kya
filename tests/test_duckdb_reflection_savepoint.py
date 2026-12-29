@@ -1,0 +1,724 @@
+"""DuckDB must not be sent SQLAlchemy catalog reflection or SAVEPOINTs.
+
+Two defects, one symptom (a write that "succeeds" and is then gone):
+
+* SQLAlchemy 2.1's PostgreSQL column-reflection query joins
+  ``pg_catalog.pg_collation``, which DuckDB cannot bind. On DuckDB 2.x a
+  failed statement aborts the whole transaction, so every fail-soft
+  schema step that reflected columns poisoned the caller's transaction.
+* ``Session.begin_nested()`` emits ``SAVEPOINT``, which DuckDB's parser
+  rejects. On DuckDB 2.x the rejection aborts the transaction and the
+  following COMMIT silently rolls back, so the evidence row vanished.
+
+The tests below pin the observable outcomes (rows exist, chain verifies,
+no failure logged, no offending statement sent) rather than the
+implementation, plus the other dialects' unchanged behaviour.
+"""
+from __future__ import annotations
+
+import ast
+import logging
+import pathlib
+import shutil
+import types
+
+import pytest
+
+pytest.importorskip("duckdb_engine")
+
+from sqlalchemy import create_engine, event, inspect, text  # noqa: E402
+from sqlalchemy.orm import sessionmaker  # noqa: E402
+
+from kya import evidence as ev  # noqa: E402
+from kya._portable import (  # noqa: E402
+    SAVEPOINTLESS_DIALECTS,
+    reflect_columns,
+    supports_savepoint,
+)
+from kya.invocations import ensure_invocations_table, record_invocation  # noqa: E402
+
+TENANT = "11111111-2222-3333-4444-555555555d0c"
+_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+_FAILURE_PHRASES = (
+    "agent_key migration FAILED",
+    "evidence_row_count reconcile FAILED",
+    "evidence_row_count_signature reconcile FAILED",
+    "counter-signature backfill FAILED",
+    "id-default column probe failed",
+)
+# What the broken behaviour sent to DuckDB.
+_FORBIDDEN_REFLECTION_SQL = ("pg_collation", "pg_attribute")
+
+
+class _Recorder:
+    """Collects every statement the engine sends to the driver."""
+
+    def __init__(self, engine):
+        self.statements: list[str] = []
+        event.listen(engine, "before_cursor_execute", self._on)
+
+    def _on(self, conn, cursor, statement, parameters, context, executemany):
+        self.statements.append(statement)
+
+    def matching(self, *needles: str) -> list[str]:
+        return [
+            s for s in self.statements
+            if any(n.lower() in s.lower() for n in needles)
+        ]
+
+
+@pytest.fixture
+def duck():
+    engine = create_engine("duckdb:///:memory:")
+    rec = _Recorder(engine)
+    Session = sessionmaker(bind=engine)
+    try:
+        yield engine, Session, rec
+    finally:
+        engine.dispose()
+
+
+def _fresh_stack(db):
+    ensure_invocations_table(db)
+    ev.init_evidence_table(db)
+    db.commit()
+
+
+def _new_invocation(db) -> int:
+    inv = record_invocation(
+        db, tenant_id=TENANT, agent_key="agent-a", mode="hybrid",
+        outcome="success",
+    )
+    db.commit()
+    return int(inv)
+
+
+def _evidence_count(db, inv: int) -> int:
+    return db.execute(text(
+        "SELECT COUNT(*) FROM kya_evidence "
+        "WHERE tenant_id = :t AND invocation_id = :i"
+    ), {"t": TENANT, "i": inv}).scalar()
+
+
+def _counter(db, inv: int):
+    return db.execute(text(
+        "SELECT evidence_row_count, evidence_row_count_signature "
+        "FROM kya_invocations WHERE tenant_id = :t AND id = :i"
+    ), {"t": TENANT, "i": inv}).fetchone()
+
+
+# ── (1) reflect_columns ─────────────────────────────────────────────
+
+
+_REFLECT_DDL = (
+    "CREATE TABLE refl_t ("
+    "id INTEGER NOT NULL, "
+    "name VARCHAR(32) NOT NULL, "
+    "note TEXT, "
+    "flag INTEGER DEFAULT 7, "
+    "label VARCHAR DEFAULT 'x')"
+)
+_REFLECT_NAMES = ["id", "name", "note", "flag", "label"]
+
+
+class TestReflectColumnsDuckDB:
+    def test_names_order_and_defaults_of_a_real_table(self, duck):
+        engine, _, _ = duck
+        with engine.connect() as conn:
+            conn.execute(text(_REFLECT_DDL))
+            cols = reflect_columns(conn, "refl_t")
+        assert [c["name"] for c in cols] == _REFLECT_NAMES
+        by = {c["name"]: c for c in cols}
+        assert by["id"]["default"] is None
+        assert by["note"]["default"] is None
+        assert by["flag"]["default"] is not None
+        assert "7" in str(by["flag"]["default"])
+        assert "x" in str(by["label"]["default"])
+        for c in cols:
+            assert c["type"] is not None
+            # Inspector-shaped: the type is a SQLAlchemy type object.
+            assert hasattr(c["type"], "compile")
+
+    def test_shape_matches_inspector_on_sqlite(self, duck):
+        engine, _, _ = duck
+        with engine.connect() as conn:
+            conn.execute(text(_REFLECT_DDL))
+            duck_cols = reflect_columns(conn, "refl_t")
+        lite = create_engine("sqlite:///:memory:")
+        try:
+            with lite.connect() as conn:
+                conn.execute(text(_REFLECT_DDL))
+                lite_cols = inspect(conn).get_columns("refl_t")
+                routed = reflect_columns(conn, "refl_t")
+        finally:
+            lite.dispose()
+        # Same call, same answer on a non-DuckDB dialect.
+        assert [
+            {k: (repr(v) if k == "type" else v) for k, v in c.items()}
+            for c in routed
+        ] == [
+            {k: (repr(v) if k == "type" else v) for k, v in c.items()}
+            for c in lite_cols
+        ]
+        assert [c["name"] for c in duck_cols] == [c["name"] for c in lite_cols]
+        for d, s in zip(duck_cols, lite_cols):
+            assert set(d) <= set(s), "extra keys the Inspector never returns"
+            assert {"name", "type", "default"} <= set(d)
+            assert (d["default"] is None) == (s["default"] is None), d["name"]
+
+    def test_missing_table_returns_empty_list(self, duck):
+        """Pinned contract: absent table -> [] (never raises), and the
+        connection stays usable (no aborted transaction)."""
+        engine, _, _ = duck
+        with engine.connect() as conn:
+            assert reflect_columns(conn, "no_such_table") == []
+            assert reflect_columns(conn, "no_such_table", schema="main") == []
+            assert conn.execute(text("SELECT 41 + 1")).scalar() == 42
+
+    def test_schema_argument_selects_the_schema(self, duck):
+        engine, _, _ = duck
+        with engine.connect() as conn:
+            conn.execute(text("CREATE SCHEMA other_s"))
+            conn.execute(text("CREATE TABLE other_s.sch_t (only_here INTEGER)"))
+            conn.execute(text("CREATE TABLE sch_t (in_main INTEGER)"))
+            assert [c["name"] for c in reflect_columns(conn, "sch_t")] == ["in_main"]
+            assert [
+                c["name"] for c in reflect_columns(conn, "sch_t", schema="other_s")
+            ] == ["only_here"]
+
+    def test_never_sends_catalog_reflection_sql(self, duck):
+        engine, _, rec = duck
+        with engine.connect() as conn:
+            conn.execute(text(_REFLECT_DDL))
+            reflect_columns(conn, "refl_t")
+            reflect_columns(conn, "no_such_table")
+        assert rec.matching("information_schema.columns"), (
+            "reflect_columns did not read information_schema on DuckDB"
+        )
+        assert rec.matching(*_FORBIDDEN_REFLECTION_SQL) == []
+
+    def test_does_not_poison_an_open_transaction(self, duck):
+        engine, Session, _ = duck
+        with Session() as db:
+            db.execute(text("CREATE TABLE keep_me (a INTEGER)"))
+            db.execute(text("INSERT INTO keep_me VALUES (1)"))
+            reflect_columns(db.connection(), "keep_me")
+            reflect_columns(db.connection(), "missing")
+            db.commit()
+        with Session() as db:
+            assert db.execute(text("SELECT COUNT(*) FROM keep_me")).scalar() == 1
+
+
+def _rebuild_without(db, table: str, drop: tuple[str, ...]) -> None:
+    """Recreate ``table`` minus ``drop`` columns (DuckDB refuses DROP COLUMN
+    on an indexed table, and the indexes go with the old table)."""
+    keep = [c["name"] for c in reflect_columns(db.connection(), table)
+            if c["name"] not in drop]
+    cols = ", ".join(keep)
+    db.execute(text(f"CREATE TABLE {table}__old AS SELECT {cols} FROM {table}"))
+    db.execute(text(f"DROP TABLE {table}"))
+    db.execute(text(f"ALTER TABLE {table}__old RENAME TO {table}"))
+    db.commit()
+
+
+# ── (2) fail-soft schema steps stay quiet ───────────────────────────
+
+
+def _offending_records(caplog):
+    return [
+        r for r in caplog.records
+        if r.levelno >= logging.WARNING
+        and r.name.startswith("kya")
+        and any(p in r.getMessage() for p in _FAILURE_PHRASES)
+    ]
+
+
+class TestNoSchemaStepFailuresLogged:
+    def test_fresh_duckdb_write_path(self, duck, caplog):
+        _, Session, rec = duck
+        caplog.set_level(logging.DEBUG)
+        with Session() as db:
+            _fresh_stack(db)
+            inv = _new_invocation(db)
+            ev.record_evidence(
+                db, TENANT, inv, "prompt", {"content": "hi"}, role="user",
+            )
+            ensure_invocations_table(db)  # steady-state second boot
+            db.commit()
+        bad = _offending_records(caplog)
+        assert bad == [], [r.getMessage() for r in bad]
+        assert rec.matching(*_FORBIDDEN_REFLECTION_SQL) == []
+
+    def test_legacy_table_without_counter_columns_is_upgraded_quietly(
+        self, duck, caplog,
+    ):
+        """A pre-counter table takes the ALTER branches; those branches
+        reflect columns first, which is where the transaction used to
+        be poisoned."""
+        _, Session, rec = duck
+        caplog.set_level(logging.DEBUG)
+        with Session() as db:
+            ensure_invocations_table(db)
+            db.commit()
+            _rebuild_without(db, "kya_invocations", (
+                "evidence_row_count", "evidence_row_count_signature"))
+            assert not {"evidence_row_count", "evidence_row_count_signature"} & {
+                c["name"] for c in reflect_columns(
+                    db.connection(), "kya_invocations")}
+            ensure_invocations_table(db)
+            db.commit()
+            names = {c["name"] for c in reflect_columns(
+                db.connection(), "kya_invocations")}
+            inv = _new_invocation(db)
+        assert {"evidence_row_count", "evidence_row_count_signature"} <= names
+        assert inv >= 1
+        bad = _offending_records(caplog)
+        assert bad == [], [r.getMessage() for r in bad]
+        assert rec.matching(*_FORBIDDEN_REFLECTION_SQL) == []
+
+    def test_evaluator_name_column_probe_on_legacy_evidence_table(self, duck):
+        """The evidence column probe reflects too; with a legacy table it
+        must add the column and leave the transaction alive."""
+        _, Session, rec = duck
+        with Session() as db:
+            _fresh_stack(db)
+            _rebuild_without(db, "kya_evidence", ("evaluator_name",))
+            ev._EVALUATOR_COLUMN_PROBED.clear()
+            ev._ensure_evaluator_name_column(db.connection())
+            db.commit()
+            names = {c["name"] for c in reflect_columns(
+                db.connection(), "kya_evidence")}
+            assert "evaluator_name" in names
+        assert rec.matching(*_FORBIDDEN_REFLECTION_SQL) == []
+
+    def test_pending_tool_arguments_probe_present_column_issues_no_alter(self, duck):
+        from kya import pending_invocations as pi
+
+        _, Session, rec = duck
+        with Session() as db:
+            conn = db.connection()
+            conn.execute(text(
+                f"CREATE TABLE {pi._PENDING_TABLE} (id INTEGER, tool_arguments TEXT)"
+            ))
+            pi._add_tool_arguments_column_if_missing(conn, "duckdb", "JSON")
+            db.execute(text("SELECT 1"))  # transaction still usable
+            db.commit()
+        assert rec.matching(*_FORBIDDEN_REFLECTION_SQL) == []
+        assert rec.matching("ALTER TABLE " + pi._PENDING_TABLE) == []
+
+    def test_pending_tool_arguments_probe_adds_missing_column(self, duck, caplog):
+        from kya import pending_invocations as pi
+
+        _, Session, rec = duck
+        caplog.set_level(logging.DEBUG)
+        with Session() as db:
+            conn = db.connection()
+            conn.execute(text(f"CREATE TABLE {pi._PENDING_TABLE} (id INTEGER)"))
+            pi._add_tool_arguments_column_if_missing(conn, "duckdb", "JSON")
+            names = [c["name"] for c in reflect_columns(conn, pi._PENDING_TABLE)]
+            db.commit()
+        assert names == ["id", "tool_arguments"]
+        assert rec.matching(*_FORBIDDEN_REFLECTION_SQL) == []
+        # The probe must have answered "missing" definitively, not fallen
+        # back to the blind ALTER path.
+        assert not [r for r in caplog.records
+                    if "Inspector probe skipped" in r.getMessage()]
+
+
+# ── (3) evidence survives on DuckDB ─────────────────────────────────
+
+
+class TestEvidenceOnDuckDB:
+    def test_genesis_row_counter_signature_and_chain(self, duck):
+        _, Session, _ = duck
+        with Session() as db:
+            _fresh_stack(db)
+            inv = _new_invocation(db)
+            ev.record_evidence(
+                db, TENANT, inv, "prompt", {"content": "hi"}, role="user",
+            )
+            # genesis anchor + the caller's row
+            assert _evidence_count(db, inv) == 2
+            kinds = [r[0] for r in db.execute(text(
+                "SELECT evidence_kind FROM kya_evidence "
+                "WHERE tenant_id = :t AND invocation_id = :i ORDER BY id"
+            ), {"t": TENANT, "i": inv}).fetchall()]
+            assert kinds == [ev.EVIDENCE_KIND_CHAIN_GENESIS, "prompt"]
+            count, sig = _counter(db, inv)
+            assert count == 2
+            assert sig, "counter signature missing"
+            result = ev.verify_chain(db, TENANT, inv)
+            assert result["valid"] is True, result
+            assert result["checked"] == 2
+            assert result["expected_count"] == 2
+            assert result["expected_count_signature_verified"] is True
+
+    def test_rows_are_durable_across_sessions(self, duck):
+        """The original symptom: the commit reported success and the
+        row was gone. Read through a separate session."""
+        _, Session, _ = duck
+        with Session() as db:
+            _fresh_stack(db)
+            inv = _new_invocation(db)
+            ev.record_evidence(db, TENANT, inv, "prompt", {"c": 1}, role="user")
+        with Session() as other:
+            assert _evidence_count(other, inv) == 2
+            assert _counter(other, inv)[0] == 2
+
+    def test_transaction_usable_after_write_and_second_write_chains(self, duck):
+        _, Session, _ = duck
+        with Session() as db:
+            _fresh_stack(db)
+            inv = _new_invocation(db)
+            ev.record_evidence(db, TENANT, inv, "prompt", {"c": 1}, role="user")
+            ev.record_evidence(
+                db, TENANT, inv, "response", {"c": 2}, role="assistant",
+            )
+            assert _evidence_count(db, inv) == 3
+            assert _counter(db, inv)[0] == 3
+            result = ev.verify_chain(db, TENANT, inv)
+            assert result["valid"] is True, result
+            assert result["checked"] == 3
+            assert result["expected_count"] == 3
+
+
+# ── (4) SAVEPOINT usage per dialect ─────────────────────────────────
+
+
+def _savepoints(rec):
+    return [s for s in rec.statements if "savepoint" in s.lower()]
+
+
+class TestSavepointUsage:
+    def test_duckdb_never_receives_a_savepoint(self, duck):
+        _, Session, rec = duck
+        with Session() as db:
+            _fresh_stack(db)
+            inv = _new_invocation(db)
+            ev.record_evidence(db, TENANT, inv, "prompt", {"c": 1}, role="user")
+            ev.record_evidence(db, TENANT, inv, "response", {"c": 2})
+        assert _savepoints(rec) == []
+
+    @staticmethod
+    def _legacy_sqlite(counter_columns: tuple[str, ...]):
+        eng = create_engine("sqlite:///:memory:")
+        Session = sessionmaker(bind=eng)
+        rec = _Recorder(eng)
+        with Session() as db:
+            cols = "".join(f", {c} {'INTEGER' if c == 'evidence_row_count' else 'TEXT'}"
+                           for c in counter_columns)
+            db.execute(text(
+                "CREATE TABLE kya_invocations ("
+                "id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL" + cols + ")"
+            ))
+            db.execute(text(
+                "INSERT INTO kya_invocations (id, tenant_id) VALUES (1, :t)"
+            ), {"t": TENANT})
+            ev.init_evidence_table(db)
+            db.commit()
+        return eng, Session, rec
+
+    def test_sqlite_counter_failure_keeps_the_row_and_rolls_back_only_the_bump(self):
+        """The first UPDATE (counter) succeeds, the second (signature
+        column missing) fails. The SAVEPOINT must undo the first one and
+        leave the evidence row to commit."""
+        eng, Session, rec = self._legacy_sqlite(("evidence_row_count",))
+        try:
+            with Session() as db:
+                ev.record_evidence(
+                    db, TENANT, 1, "prompt", {"c": 1}, role="user",
+                )
+            with Session() as other:
+                assert _evidence_count(other, 1) == 2  # genesis + row
+                n = other.execute(text(
+                    "SELECT evidence_row_count FROM kya_invocations WHERE id = 1"
+                )).scalar()
+                assert not n, (
+                    "counter bump was not rolled back with its SAVEPOINT"
+                )
+            assert _savepoints(rec), "SQLite path no longer uses a SAVEPOINT"
+        finally:
+            eng.dispose()
+
+    def test_sqlite_missing_both_counter_columns_keeps_the_row(self):
+        eng, Session, _ = self._legacy_sqlite(())
+        try:
+            with Session() as db:
+                ev.record_evidence(db, TENANT, 1, "prompt", {"c": 1})
+            with Session() as other:
+                assert _evidence_count(other, 1) == 2
+        finally:
+            eng.dispose()
+
+    def test_sqlite_healthy_schema_bumps_counter(self):
+        eng, Session, _ = self._legacy_sqlite(
+            ("evidence_row_count", "evidence_row_count_signature"))
+        try:
+            with Session() as db:
+                ev.record_evidence(db, TENANT, 1, "prompt", {"c": 1})
+            with Session() as other:
+                count, sig = _counter(other, 1)
+                assert count == 2 and sig
+        finally:
+            eng.dispose()
+
+
+# ── (5) supports_savepoint ──────────────────────────────────────────
+
+
+def _stub(name: str, via_bind: bool = False):
+    dialect = types.SimpleNamespace(name=name)
+    if via_bind:
+        bind = types.SimpleNamespace(dialect=dialect)
+        return types.SimpleNamespace(get_bind=lambda: bind)
+    return types.SimpleNamespace(dialect=dialect)
+
+
+class TestSupportsSavepoint:
+    @pytest.mark.parametrize("via_bind", [False, True])
+    @pytest.mark.parametrize(
+        "name,expected",
+        [
+            ("duckdb", False),
+            ("sqlite", True),
+            ("postgresql", True),
+            ("mysql", True),
+        ],
+    )
+    def test_by_dialect_name(self, name, expected, via_bind):
+        assert supports_savepoint(_stub(name, via_bind)) is expected
+
+    def test_savepointless_set_is_exactly_duckdb(self):
+        assert tuple(SAVEPOINTLESS_DIALECTS) == ("duckdb",)
+
+    def test_real_session_and_connection(self, duck):
+        engine, Session, _ = duck
+        with Session() as db:
+            assert supports_savepoint(db) is False
+            assert supports_savepoint(db.connection()) is False
+        lite = create_engine("sqlite:///:memory:")
+        try:
+            with sessionmaker(bind=lite)() as db:
+                assert supports_savepoint(db) is True
+        finally:
+            lite.dispose()
+
+
+# ── (6) legacy DuckDB schema takes the pre-flight path ──────────────
+
+
+class TestLegacyDuckDBPreflight:
+    def _legacy(self, Session, counter_columns: tuple[str, ...]):
+        with Session() as db:
+            cols = "".join(f", {c} {'INTEGER' if c == 'evidence_row_count' else 'VARCHAR'}"
+                           for c in counter_columns)
+            db.execute(text(
+                "CREATE TABLE kya_invocations ("
+                "id BIGINT PRIMARY KEY, tenant_id VARCHAR NOT NULL" + cols + ")"
+            ))
+            db.execute(text(
+                "INSERT INTO kya_invocations (id, tenant_id) VALUES (1, :t)"
+            ), {"t": TENANT})
+            ev.init_evidence_table(db)
+            db.commit()
+
+    @pytest.mark.parametrize(
+        "present", [(), ("evidence_row_count",)],
+        ids=["no_counter_columns", "only_counter_no_signature"],
+    )
+    def test_row_commits_and_transaction_stays_usable(self, duck, present):
+        _, Session, rec = duck
+        self._legacy(Session, present)
+        with Session() as db:
+            ev.record_evidence(db, TENANT, 1, "prompt", {"c": 1}, role="user")
+            ev.record_evidence(db, TENANT, 1, "response", {"c": 2})
+        with Session() as other:
+            assert _evidence_count(other, 1) == 3
+            if present:
+                assert not other.execute(text(
+                    "SELECT evidence_row_count FROM kya_invocations WHERE id = 1"
+                )).scalar(), "pre-flight must skip the bump entirely"
+        assert _savepoints(rec) == []
+
+    def test_missing_invocations_table_does_not_lose_the_row(self, duck):
+        _, Session, _ = duck
+        with Session() as db:
+            ev.init_evidence_table(db)
+            db.commit()
+        with Session() as db:
+            ev.record_evidence(db, TENANT, 77, "prompt", {"c": 1})
+        with Session() as other:
+            assert _evidence_count(other, 77) == 2
+
+    def test_healthy_parent_row_missing_is_not_an_error(self, duck):
+        """No parent invocation row: the UPDATE matches nothing. Evidence
+        still lands (evidence-only ingest)."""
+        _, Session, _ = duck
+        with Session() as db:
+            _fresh_stack(db)
+            ev.record_evidence(db, TENANT, 999, "prompt", {"c": 1})
+        with Session() as other:
+            assert _evidence_count(other, 999) == 2
+
+    def test_counter_columns_present_reports_truthfully(self, duck):
+        _, Session, _ = duck
+        self._legacy(Session, ("evidence_row_count",))
+        with Session() as db:
+            assert ev._counter_columns_present(db) is False
+            db.execute(text(
+                "ALTER TABLE kya_invocations ADD COLUMN "
+                "evidence_row_count_signature VARCHAR"
+            ))
+            assert ev._counter_columns_present(db) is True
+
+
+# ── (7) unexpected mid-bump errors propagate on DuckDB ──────────────
+
+
+class TestMidBumpErrorPropagatesOnDuckDB:
+    def test_error_is_not_swallowed(self, duck, monkeypatch):
+        _, Session, _ = duck
+
+        def boom(*a, **k):
+            raise RuntimeError("mid-bump failure")
+
+        with Session() as db:
+            _fresh_stack(db)
+            inv = _new_invocation(db)
+            monkeypatch.setattr(ev, "_bump_counter_and_resign", boom)
+            with pytest.raises(RuntimeError, match="mid-bump failure"):
+                ev.record_evidence(db, TENANT, inv, "prompt", {"c": 1})
+            db.rollback()
+
+    def test_error_is_swallowed_where_a_savepoint_exists(self, monkeypatch):
+        """Contrast: on SQLite the same error is absorbed by the
+        SAVEPOINT and the row still commits."""
+        eng = create_engine("sqlite:///:memory:")
+        Session = sessionmaker(bind=eng)
+
+        def boom(*a, **k):
+            raise RuntimeError("mid-bump failure")
+
+        try:
+            with Session() as db:
+                ensure_invocations_table(db)
+                ev.init_evidence_table(db)
+                db.commit()
+                inv = _new_invocation(db)
+                monkeypatch.setattr(ev, "_bump_counter_and_resign", boom)
+                ev.record_evidence(db, TENANT, inv, "prompt", {"c": 1})
+            with Session() as other:
+                assert _evidence_count(other, inv) == 2
+        finally:
+            eng.dispose()
+
+
+# ── (8) sibling sweep: no reachable reflection on DuckDB ────────────
+
+_BANNED_REFLECTION_CALLS = frozenset({
+    "get_columns", "get_multi_columns", "get_indexes", "get_multi_indexes",
+    "get_pk_constraint", "get_foreign_keys", "get_unique_constraints",
+    "get_check_constraints", "reflect", "reflect_table",
+})
+# (relative path, enclosing function) -> reason
+_REFLECTION_ALLOWED = {
+    ("kya/_portable.py", "reflect_columns"):
+        "the non-DuckDB branch; DuckDB returns before reaching it",
+}
+# A begin_nested() is acceptable only inside a function that consults one
+# of these gates.
+_SAVEPOINT_GATES = ("supports_savepoint", "_SAVEPOINT_DIALECTS")
+
+
+def _enclosing_functions(tree):
+    """Yield (node, innermost enclosing function name or '<module>')."""
+    def walk(node, current):
+        for child in ast.iter_child_nodes(node):
+            name = current
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = child.name
+            yield child, name
+            yield from walk(child, name)
+    yield from walk(tree, "<module>")
+
+
+def _function_source_map(tree, source):
+    out = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            out.setdefault(node.name, "")
+            out[node.name] += ast.get_source_segment(source, node) or ""
+    return out
+
+
+def _scan(root: pathlib.Path, packages=("kya", "kya_gateway")):
+    """Return violations as (relpath, line, what)."""
+    violations = []
+    for pkg in packages:
+        for path in sorted((root / pkg).rglob("*.py")):
+            rel = path.relative_to(root).as_posix()
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source)
+            funcs = _function_source_map(tree, source)
+            for node, fn in _enclosing_functions(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                attr = node.func.attr if isinstance(node.func, ast.Attribute) else None
+                if attr in _BANNED_REFLECTION_CALLS:
+                    if (rel, fn) not in _REFLECTION_ALLOWED:
+                        violations.append((rel, node.lineno, f"{attr}() in {fn}"))
+                elif attr == "begin_nested":
+                    if not any(g in funcs.get(fn, "") for g in _SAVEPOINT_GATES):
+                        violations.append(
+                            (rel, node.lineno, f"ungated begin_nested() in {fn}"))
+    return violations
+
+
+class TestNoReachableReflectionOnDuckDB:
+    def test_package_is_clean(self):
+        assert _scan(_ROOT) == []
+
+    def test_allow_list_entry_still_exists(self):
+        """A stale allow-list entry would hide a rename."""
+        tree = ast.parse((_ROOT / "kya/_portable.py").read_text(encoding="utf-8"))
+        assert any(
+            isinstance(n, ast.FunctionDef) and n.name == "reflect_columns"
+            for n in ast.walk(tree)
+        )
+
+    @pytest.mark.parametrize(
+        "planted,expected",
+        [
+            ("def f(c):\n    return inspect(c).get_columns('t')\n", "get_columns"),
+            ("def f(i):\n    return i.get_indexes('t')\n", "get_indexes"),
+            ("def f(db):\n    with db.begin_nested():\n        pass\n",
+             "begin_nested"),
+        ],
+    )
+    def test_guard_fires_on_a_planted_call(self, tmp_path, planted, expected):
+        for pkg in ("kya", "kya_gateway"):
+            shutil.copytree(
+                _ROOT / pkg, tmp_path / pkg,
+                ignore=shutil.ignore_patterns("__pycache__"),
+            )
+        assert _scan(tmp_path) == [], "copy must start clean"
+        (tmp_path / "kya" / "planted_module.py").write_text(planted, encoding="utf-8")
+        found = _scan(tmp_path)
+        assert len(found) == 1, found
+        assert found[0][0] == "kya/planted_module.py"
+        assert expected in found[0][2]
+
+    def test_guard_fires_when_the_allowed_function_is_renamed(self, tmp_path):
+        for pkg in ("kya", "kya_gateway"):
+            shutil.copytree(
+                _ROOT / pkg, tmp_path / pkg,
+                ignore=shutil.ignore_patterns("__pycache__"),
+            )
+        p = tmp_path / "kya" / "_portable.py"
+        p.write_text(
+            p.read_text(encoding="utf-8").replace(
+                "def reflect_columns(", "def reflect_columns_renamed("),
+            encoding="utf-8",
+        )
+        assert any("get_columns" in v[2] for v in _scan(tmp_path))
