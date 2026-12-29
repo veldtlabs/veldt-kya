@@ -52,9 +52,13 @@ scheme follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the evidence-counter migrations silently unapplied. DuckDB now reads
   `information_schema.columns` instead of using SQLAlchemy reflection, and
   the evidence counter update no longer issues a `SAVEPOINT`, which DuckDB
-  does not support and which cost the evidence row on DuckDB 2.0. Other
-  dialects are unchanged. DuckDB 2.0 also needs `pytz` and, on platforms
-  without a system timezone database, `tzdata`.
+  does not support and which cost the evidence row on DuckDB 2.0. The
+  evidence counter bump now runs on DuckDB (it never did before, so
+  `evidence_row_count` stayed NULL there); an error in the middle of the
+  bump now propagates from `record_evidence` on DuckDB and rolls the
+  session back, where other dialects still absorb it. Other dialects are
+  unchanged. DuckDB 2.0 needs the `tzdata` package on platforms without a
+  system timezone database (Windows, slim images).
 
 ### Changed
 - `ensure_principal_table` is memoized per engine, after the

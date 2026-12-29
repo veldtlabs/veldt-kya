@@ -474,14 +474,22 @@ def _bump_counter_failsoft(db, tenant_id, invocation_id, key, what: str) -> None
     SAVEPOINT existed to absorb (a missing parent row is not an error;
     the UPDATE matches nothing). Row, counter and signature remain
     atomic because they share the one transaction. An unexpected error
-    mid-bump propagates rather than being swallowed, since the
-    transaction is already unusable and swallowing it would lose the row
-    with no signal.
+    mid-bump rolls the session back and propagates rather than being
+    swallowed, since the transaction is already unusable and swallowing
+    it would lose the row with no signal.
     """
     from ._portable import supports_savepoint
     if not supports_savepoint(db):
         if _counter_columns_present(db):
-            _bump_counter_and_resign(db, tenant_id, invocation_id, key)
+            try:
+                _bump_counter_and_resign(db, tenant_id, invocation_id, key)
+            except Exception:
+                # The failed statement already aborted the DuckDB
+                # transaction. Discard it so a caller that catches
+                # this does not keep using a session whose later
+                # commit would silently drop its work.
+                db.rollback()
+                raise
         else:
             logger.debug("[KYA-EVIDENCE] %s skipped: counter columns absent", what)
         return
