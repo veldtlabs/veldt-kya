@@ -187,6 +187,40 @@ class TestReflectColumnsDuckDB:
                 c["name"] for c in reflect_columns(conn, "sch_t", schema="other_s")
             ] == ["only_here"]
 
+    def test_other_attached_catalog_with_same_table_name_is_not_merged(self, duck):
+        """Only the current catalog's table is reflected. A table of the
+        same name in an attached database must not add its columns."""
+        engine, _, _ = duck
+        with engine.connect() as conn:
+            conn.execute(text("ATTACH ':memory:' AS other_db"))
+            conn.execute(text("CREATE TABLE other_db.refl_t (z INTEGER, y TEXT)"))
+            conn.commit()  # one transaction may write to only one catalog
+            conn.execute(text(_REFLECT_DDL))
+            names = [c["name"] for c in reflect_columns(conn, "refl_t")]
+        assert names == _REFLECT_NAMES
+
+    def test_table_name_match_is_exact_like_the_inspector(self, duck):
+        """DuckDB preserves the case a table was created with; the
+        lookup is an exact match, as it is for the Inspector on other
+        dialects."""
+        engine, _, _ = duck
+        with engine.connect() as conn:
+            conn.execute(text("CREATE TABLE CaseTab (a INTEGER)"))
+            assert [c["name"] for c in reflect_columns(conn, "CaseTab")] == ["a"]
+            assert reflect_columns(conn, "casetab") == []
+
+    def test_default_schema_is_the_current_schema_not_main(self, duck):
+        engine, _, _ = duck
+        with engine.connect() as conn:
+            conn.execute(text("CREATE SCHEMA s_cur"))
+            conn.execute(text("CREATE TABLE sch_cur (in_main INTEGER)"))
+            conn.execute(text("CREATE TABLE s_cur.sch_cur (in_cur INTEGER)"))
+            conn.execute(text("SET schema = 's_cur'"))
+            assert [c["name"] for c in reflect_columns(conn, "sch_cur")] == ["in_cur"]
+            assert [
+                c["name"] for c in reflect_columns(conn, "sch_cur", schema="main")
+            ] == ["in_main"]
+
     def test_never_sends_catalog_reflection_sql(self, duck):
         engine, _, rec = duck
         with engine.connect() as conn:
@@ -291,6 +325,22 @@ class TestNoSchemaStepFailuresLogged:
                 db.connection(), "kya_evidence")}
             assert "evaluator_name" in names
         assert rec.matching(*_FORBIDDEN_REFLECTION_SQL) == []
+
+    def test_evaluator_name_probe_column_present_issues_no_alter(self, duck, caplog):
+        _, Session, rec = duck
+        caplog.set_level(logging.DEBUG)
+        with Session() as db:
+            _fresh_stack(db)
+            ev._EVALUATOR_COLUMN_PROBED.clear()  # url-keyed one-shot cache
+            conn = db.connection()
+            ev._ensure_evaluator_name_column(conn)
+            assert db.execute(text("SELECT 1")).scalar() == 1
+            db.commit()
+        assert rec.matching("ALTER TABLE kya_evidence") == []
+        assert not [r for r in caplog.records
+                    if r.name.startswith("kya") and r.levelno >= logging.WARNING
+                    and "evaluator_name" in r.getMessage()]
+        ev._EVALUATOR_COLUMN_PROBED.clear()
 
     def test_pending_tool_arguments_probe_present_column_issues_no_alter(self, duck):
         from kya import pending_invocations as pi
@@ -524,8 +574,10 @@ class TestLegacyDuckDBPreflight:
             db.commit()
 
     @pytest.mark.parametrize(
-        "present", [(), ("evidence_row_count",)],
-        ids=["no_counter_columns", "only_counter_no_signature"],
+        "present",
+        [(), ("evidence_row_count",), ("evidence_row_count_signature",)],
+        ids=["no_counter_columns", "only_counter_no_signature",
+             "only_signature_no_counter"],
     )
     def test_row_commits_and_transaction_stays_usable(self, duck, present):
         _, Session, rec = duck
@@ -535,7 +587,7 @@ class TestLegacyDuckDBPreflight:
             ev.record_evidence(db, TENANT, 1, "response", {"c": 2})
         with Session() as other:
             assert _evidence_count(other, 1) == 3
-            if present:
+            if "evidence_row_count" in present:
                 assert not other.execute(text(
                     "SELECT evidence_row_count FROM kya_invocations WHERE id = 1"
                 )).scalar(), "pre-flight must skip the bump entirely"
@@ -722,3 +774,179 @@ class TestNoReachableReflectionOnDuckDB:
             encoding="utf-8",
         )
         assert any("get_columns" in v[2] for v in _scan(tmp_path))
+
+
+# ── (D) a failed bump rolls the DuckDB session back ─────────────────
+
+
+def _failing_bump(db, *a, **k):
+    db.execute(text("SELECT * FROM no_such_table_for_bump"))
+
+
+class TestFailedBumpRollsBackOnDuckDB:
+    def test_raises_session_stays_usable_next_write_succeeds(self, duck, monkeypatch):
+        _, Session, _ = duck
+        with Session() as db:
+            _fresh_stack(db)
+            inv = _new_invocation(db)
+            with monkeypatch.context() as m:
+                m.setattr(ev, "_bump_counter_and_resign", _failing_bump)
+                with pytest.raises(Exception):
+                    ev.record_evidence(db, TENANT, inv, "prompt", {"a": 1})
+            # No db.rollback() here: the session itself must be usable.
+            assert db.execute(text("SELECT COUNT(*) FROM kya_invocations")).scalar() == 1
+            assert _evidence_count(db, inv) == 0  # nothing half-written
+            ev.record_evidence(db, TENANT, inv, "prompt", {"a": 2})
+            assert _evidence_count(db, inv) == 2  # genesis + the row
+            count, sig = _counter(db, inv)
+            assert count == 2 and sig
+            assert ev.verify_chain(db, TENANT, inv)["valid"] is True
+        with Session() as other:
+            assert _evidence_count(other, inv) == 2
+
+    @pytest.mark.parametrize("shape", ["shared_session", "scoped_session"])
+    def test_swallowing_caller_leaves_a_usable_session(self, duck, monkeypatch, shape):
+        """Callers across the package wrap record_evidence in a broad
+        except and carry on. What they carry on with must still commit."""
+        _, Session, _ = duck
+
+        def swallowing(db):
+            try:
+                return ev.record_evidence(db, TENANT, inv, "prompt", {"a": 1})
+            except Exception:  # noqa: BLE001 - the pattern under test
+                return None
+
+        with Session() as db:
+            _fresh_stack(db)
+            inv = _new_invocation(db)
+            monkeypatch.setattr(ev, "_bump_counter_and_resign", _failing_bump)
+            if shape == "shared_session":
+                assert swallowing(db) is None
+                # the caller's next, unrelated write on the same session
+                second = record_invocation(
+                    db, tenant_id=TENANT, agent_key="agent-b", mode="hybrid",
+                    outcome="success",
+                )
+                db.commit()
+                assert int(second) > inv
+            else:
+                with Session() as scoped:
+                    assert swallowing(scoped) is None
+                    assert scoped.execute(text("SELECT 1")).scalar() == 1
+                    scoped.commit()
+        with Session() as other:
+            n = other.execute(text("SELECT COUNT(*) FROM kya_invocations")).scalar()
+            assert n == (2 if shape == "shared_session" else 1)
+            assert _evidence_count(other, inv) == 0
+
+    def test_savepoint_dialect_does_not_roll_back_the_row(self):
+        """SQLite keeps the SAVEPOINT guarantee: the failing bump is
+        absorbed and the evidence row committed, not rolled back."""
+        eng = create_engine("sqlite:///:memory:")
+        Session = sessionmaker(bind=eng)
+        try:
+            with Session() as db:
+                ensure_invocations_table(db)
+                ev.init_evidence_table(db)
+                db.commit()
+                inv = _new_invocation(db)
+                with pytest.MonkeyPatch.context() as m:
+                    m.setattr(ev, "_bump_counter_and_resign", _failing_bump)
+                    ev.record_evidence(db, TENANT, inv, "prompt", {"a": 1})
+            with Session() as other:
+                assert _evidence_count(other, inv) == 2
+        finally:
+            eng.dispose()
+
+
+# ── (A) PostgreSQL custom schema (schema= is honoured) ──────────────
+
+
+@pytest.fixture
+def pg_conn():
+    import os
+
+    url = os.environ.get("KYA_TEST_POSTGRES_URL", "")
+    if not url:
+        pytest.skip("KYA_TEST_POSTGRES_URL not set")
+    if "18432" in url or "veldt_kya" in url:
+        pytest.skip("refusing to touch a shared development database")
+    from sqlalchemy.engine import make_url
+
+    base = make_url(url)
+    dbname = "duckt_reflect_test"
+    admin = create_engine(base.set(database="postgres"), isolation_level="AUTOCOMMIT")
+    try:
+        with admin.connect() as c:
+            c.execute(text(f"DROP DATABASE IF EXISTS {dbname}"))
+            c.execute(text(f"CREATE DATABASE {dbname}"))
+    except Exception as exc:  # noqa: BLE001
+        admin.dispose()
+        pytest.skip(f"PostgreSQL not reachable: {type(exc).__name__}")
+    eng = create_engine(base.set(database=dbname))
+    try:
+        with eng.connect() as conn:
+            yield conn
+            conn.rollback()
+    finally:
+        eng.dispose()
+        with admin.connect() as c:
+            c.execute(text(f"DROP DATABASE IF EXISTS {dbname} WITH (FORCE)"))
+        admin.dispose()
+
+
+class TestPostgresCustomSchema:
+    def test_reflect_columns_honours_schema(self, pg_conn):
+        pg_conn.execute(text("CREATE SCHEMA duckt_s"))
+        pg_conn.execute(text("CREATE TABLE same_name (in_public INTEGER)"))
+        pg_conn.execute(text("CREATE TABLE duckt_s.same_name (in_custom INTEGER, more TEXT)"))
+        assert [c["name"] for c in reflect_columns(pg_conn, "same_name", schema="duckt_s")] == [
+            "in_custom", "more"]
+        assert [c["name"] for c in reflect_columns(pg_conn, "same_name")] == ["in_public"]
+
+    def test_agent_key_migration_reads_the_custom_schema(self, pg_conn, monkeypatch):
+        from kya import invocations as inv_mod
+
+        table = inv_mod._AGENT_KEY_MIGRATIONS[0][0]
+        pg_conn.execute(text("CREATE SCHEMA duckt_s"))
+        pg_conn.execute(text(f"CREATE TABLE duckt_s.{table} (agent_key VARCHAR(100))"))
+        # Same table in the default schema, already wide: reflecting the
+        # wrong schema would conclude "wide enough" and migrate nothing.
+        pg_conn.execute(text(
+            f"CREATE TABLE {table} (agent_key VARCHAR({inv_mod.AGENT_KEY_LEN}))"))
+        monkeypatch.setattr(inv_mod, "_PG_SCHEMA", "duckt_s")
+        inv_mod._migrate_agent_key_width(pg_conn)
+        width = pg_conn.execute(text(
+            "SELECT character_maximum_length FROM information_schema.columns "
+            "WHERE table_schema = 'duckt_s' AND table_name = :t "
+            "AND column_name = 'agent_key'"), {"t": table}).scalar()
+        assert width == inv_mod.AGENT_KEY_LEN
+
+
+# ── release metadata ────────────────────────────────────────────────
+
+
+def _changelog_section(version: str) -> str:
+    path = _ROOT / "CHANGELOG.md"
+    if not path.exists():
+        pytest.skip("CHANGELOG.md not present")
+    text_ = path.read_text(encoding="utf-8")
+    start = text_.index(f"## [{version}]")
+    nxt = text_.find("\n## [", start + 1)
+    return text_[start: nxt if nxt != -1 else len(text_)]
+
+
+class TestReleaseMetadata:
+    def test_changelog_names_tzdata_not_pytz(self):
+        fixed = _changelog_section("0.5.13")
+        assert "tzdata" in fixed
+        assert "pytz" not in fixed
+
+    def test_ci_deselects_only_the_environmental_tests(self):
+        wf = _ROOT / ".github" / "workflows" / "build.yml"
+        if not wf.exists():
+            pytest.skip("workflow file not present")
+        body = wf.read_text(encoding="utf-8")
+        assert "test_delegation_overrides" not in body
+        assert "tests/test_did_web.py" in body
+        assert "tests/test_hooks_snapshot.py" in body
