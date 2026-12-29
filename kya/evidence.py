@@ -453,6 +453,45 @@ def _bump_counter_and_resign(
     ), {"s": signature, "t": tenant_id, "i": invocation_id})
 
 
+def _counter_columns_present(db) -> bool:
+    """True when ``kya_invocations`` has both counter columns."""
+    from ._portable import reflect_columns
+    names = {c["name"] for c in reflect_columns(db.connection(), "kya_invocations")}
+    return {"evidence_row_count", "evidence_row_count_signature"} <= names
+
+
+def _bump_counter_failsoft(db, tenant_id, invocation_id, key, what: str) -> None:
+    """Run ``_bump_counter_and_resign`` without losing the evidence row.
+
+    The SAVEPOINT guarantee: if the counter UPDATEs fail (missing table
+    or column on a legacy schema), only they roll back; the row insert
+    stays and the single outer commit still publishes it.
+
+    DuckDB has no SAVEPOINT, and on 2.x any failed statement aborts the
+    transaction, after which the commit silently discards the row too.
+    It gets a pre-flight instead of a rollback: the bump runs only when
+    the table and both columns exist, which are the failures the
+    SAVEPOINT existed to absorb (a missing parent row is not an error;
+    the UPDATE matches nothing). Row, counter and signature remain
+    atomic because they share the one transaction. An unexpected error
+    mid-bump propagates rather than being swallowed, since the
+    transaction is already unusable and swallowing it would lose the row
+    with no signal.
+    """
+    from ._portable import supports_savepoint
+    if not supports_savepoint(db):
+        if _counter_columns_present(db):
+            _bump_counter_and_resign(db, tenant_id, invocation_id, key)
+        else:
+            logger.debug("[KYA-EVIDENCE] %s skipped: counter columns absent", what)
+        return
+    try:
+        with db.begin_nested():
+            _bump_counter_and_resign(db, tenant_id, invocation_id, key)
+    except Exception as exc:
+        logger.debug("[KYA-EVIDENCE] %s skipped: %s", what, exc)
+
+
 # ── ORM model ───────────────────────────────────────────────────────
 
 
@@ -630,9 +669,8 @@ def _ensure_evaluator_name_column(conn) -> None:
         dialect = conn.dialect.name
         table_name = _EvidenceRow.__tablename__
         # SQLAlchemy inspect gives us a portable column list.
-        from sqlalchemy import inspect as _inspect
-        inspector = _inspect(conn)
-        existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
+        from ._portable import reflect_columns
+        existing_cols = {c["name"] for c in reflect_columns(conn, table_name)}
         if "evaluator_name" not in existing_cols:
             # Additive + nullable — safe on every supported dialect.
             # Bounded VARCHAR mirrors the ORM column definition; SQLite
@@ -993,13 +1031,9 @@ def record_evidence(
             # counter value in the SAME SAVEPOINT so an attacker cannot
             # observe an intermediate rows-without-signature (or
             # counter-without-matching-signature) state.
-            try:
-                with db.begin_nested():
-                    _bump_counter_and_resign(
-                        db, tenant_id, invocation_id, key,
-                    )
-            except Exception as exc:
-                logger.debug("[KYA-EVIDENCE] genesis counter bump skipped: %s", exc)
+            _bump_counter_failsoft(
+                db, tenant_id, invocation_id, key, "genesis counter bump",
+            )
             # Single commit publishes the genesis row AND the counter bump
             # atomically — a concurrent verify_chain reader can never see
             # rows-without-counter (false-positive tamper).
@@ -1058,13 +1092,9 @@ def record_evidence(
         # publishes row + counter + signature atomically — a concurrent
         # verify_chain reader never sees a rows-without-counter (or
         # counter-without-matching-signature) false-positive.
-        try:
-            with db.begin_nested():
-                _bump_counter_and_resign(
-                    db, tenant_id, invocation_id, key,
-                )
-        except Exception as exc:
-            logger.debug("[KYA-EVIDENCE] counter bump skipped: %s", exc)
+        _bump_counter_failsoft(
+            db, tenant_id, invocation_id, key, "counter bump",
+        )
         db.commit()
         db.refresh(row)
     finally:

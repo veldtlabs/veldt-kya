@@ -177,7 +177,7 @@ def _add_tool_arguments_column_if_missing(
     ----------------------------------------------------
     The steady-state after the first successful boot is "column already
     present" on EVERY subsequent boot. So the fast path is a probe
-    (``sqlalchemy.inspect(conn).get_columns(...)``) — portable across
+    (``kya._portable.reflect_columns``) — portable across
     postgres / sqlite / mysql / duckdb, no dialect branch, and no WARN
     log on the normal-case path. If the probe says the column is
     already there, return silently — this is the expected steady state
@@ -198,11 +198,10 @@ def _add_tool_arguments_column_if_missing(
     # (per reusability-first review policy). Portable across all four
     # supported dialects; no dialect branching needed.
     try:
-        from sqlalchemy import inspect as _sa_inspect
+        from ._portable import reflect_columns
 
         existing_cols = {
-            c["name"]
-            for c in _sa_inspect(conn).get_columns(_PENDING_TABLE)
+            c["name"] for c in reflect_columns(conn, _PENDING_TABLE)
         }
     except Exception as exc:  # noqa: BLE001
         # Inspector unavailable (very old dialect, test stub connection,

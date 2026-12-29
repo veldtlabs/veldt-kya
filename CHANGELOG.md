@@ -44,6 +44,17 @@ scheme follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `test_gateway_identity` stubbed a name that never existed, so three
   security assertions had never executed, among them that a JWT failing
   verification must not fall through to an attacker-supplied DID header.
+- The DuckDB backend failed on SQLAlchemy 2.1 and DuckDB 2.0. SQLAlchemy
+  2.1's column-reflection query cannot run on DuckDB, and DuckDB 2.0 aborts
+  the transaction on any failed statement, so the invocation, evidence and
+  pending-invocation tables could not be created or written. On DuckDB 1.x
+  with SQLAlchemy 2.1 the same error was swallowed and logged, which left
+  the evidence-counter migrations silently unapplied. DuckDB now reads
+  `information_schema.columns` instead of using SQLAlchemy reflection, and
+  the evidence counter update no longer issues a `SAVEPOINT`, which DuckDB
+  does not support and which cost the evidence row on DuckDB 2.0. Other
+  dialects are unchanged. DuckDB 2.0 also needs `pytz` and, on platforms
+  without a system timezone database, `tzdata`.
 
 ### Changed
 - `ensure_principal_table` is memoized per engine, after the

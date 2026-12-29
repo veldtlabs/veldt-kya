@@ -225,3 +225,52 @@ def build_table(name: str, *columns_and_constraints, schema: str | None = "auto"
         schema = dialect_schema_qualifier()
     md = MetaData(schema=schema)
     return Table(name, md, *columns_and_constraints)
+
+
+#: Dialects with no SAVEPOINT grammar. ``begin_nested()`` on them emits a
+#: ``SAVEPOINT`` statement the parser rejects, and on DuckDB 2.x the
+#: rejection aborts the enclosing transaction, so the caller's commit
+#: silently discards everything written in it.
+SAVEPOINTLESS_DIALECTS = ("duckdb",)
+
+
+def _dialect_name(conn_or_session) -> str:
+    dialect = getattr(conn_or_session, "dialect", None)
+    if dialect is None:
+        dialect = conn_or_session.get_bind().dialect
+    return dialect.name
+
+
+def supports_savepoint(conn_or_session) -> bool:
+    """False on dialects that cannot run ``begin_nested()``."""
+    return _dialect_name(conn_or_session) not in SAVEPOINTLESS_DIALECTS
+
+
+def reflect_columns(conn, table: str, schema: str | None = None) -> list[dict]:
+    """Column list for ``table``, shaped like ``Inspector.get_columns``.
+
+    Every dialect except DuckDB goes through the SQLAlchemy Inspector,
+    unchanged. DuckDB reads ``information_schema.columns`` directly:
+    SQLAlchemy 2.1's PostgreSQL column-reflection query joins
+    ``pg_catalog.pg_collation``, which DuckDB cannot bind, and on
+    DuckDB 2.x that failed statement aborts the whole transaction.
+
+    Each DuckDB entry carries ``name``, ``type`` (a ``String`` whose
+    ``length`` is DuckDB's reported maximum length, usually ``None``
+    because DuckDB does not enforce VARCHAR width) and ``default``.
+    """
+    if _dialect_name(conn) != "duckdb":
+        from sqlalchemy import inspect as _inspect
+        return _inspect(conn).get_columns(table, schema=schema)
+    from sqlalchemy import String, text
+    rows = conn.execute(text(
+        "SELECT column_name, character_maximum_length, column_default "
+        "FROM information_schema.columns "
+        "WHERE table_catalog = current_database() "
+        "AND table_schema = COALESCE(:s, current_schema()) "
+        "AND table_name = :t ORDER BY ordinal_position"
+    ), {"s": schema, "t": table}).fetchall()
+    return [
+        {"name": r[0], "type": String(r[1]), "default": r[2]}
+        for r in rows
+    ]
