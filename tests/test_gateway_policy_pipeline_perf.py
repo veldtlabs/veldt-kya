@@ -9,8 +9,8 @@ enrichment, the pipeline should:
        bearing one — if it fails, the cache/short-circuit combo is
        not working end-to-end.
     2. Meet a conservative wall-clock budget on a machine with a
-       simulated ~1ms DB SELECT. Per ``feedback_latency_budget``, the
-       gateway pipeline target is p50 <10 ms / p99 <50 ms. This test
+       simulated ~1ms DB SELECT. The gateway
+       pipeline target is p50 <10 ms / p99 <50 ms. This test
        asserts p50 <5 ms / p99 <20 ms for headroom.
 
 The timing assertion is intentionally slack; the compute-count
@@ -178,17 +178,16 @@ def test_perf_sabotage_cache_off_produces_n_computes(monkeypatch):
 
 
 def test_perf_tool_arguments_plumbing_non_regression(monkeypatch):
-    """Slice A M3 — the arg-plumbing hot-path overhead must not blow
+    """The arg-plumbing hot-path overhead must not blow
     the KYA latency budget.
 
-    Item #5 (2026-08-20) added ``tool_arguments`` plumbing through
-    ``evaluate()`` → ``_build_eval_input`` → flatten-into-
-    ``attributes.tool.input.<k>``. Every gateway request now walks
-    the arg dict once. This test locks in the ceiling so a future
+    ``tool_arguments`` flow through ``evaluate()`` →
+    ``_build_eval_input`` → flatten-into-``attributes.tool.input.<k>``.
+    Every gateway request walks the arg dict once. This test locks in the ceiling so a future
     "let's serialize this JSON" or "let's deep-copy" refactor lands
     with an obvious perf red flag.
 
-    Delta ceiling per project ``feedback_latency_budget``:
+    Delta ceiling:
         p50 delta < 0.5 ms
         p99 delta < 1.0 ms
 
@@ -264,7 +263,7 @@ def test_perf_tool_arguments_plumbing_non_regression(monkeypatch):
             f"delta p50={delta_p50:.1f}us p99={delta_p99:.1f}us"
         )
 
-        # Delta ceilings per feedback_latency_budget.
+        # Delta ceilings.
         # p50 delta < 0.5 ms = 500 us
         assert delta_p50 < 500, (
             f"arg-plumbing p50 delta {delta_p50:.1f}us > 500us — the "
