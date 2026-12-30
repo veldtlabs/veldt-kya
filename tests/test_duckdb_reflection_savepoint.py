@@ -1149,6 +1149,45 @@ class TestCounterBumpIsTenantScoped:
             assert result["valid"] is True, result
             assert result["expected_count"] == 2
 
+    def test_same_invocation_id_under_two_tenants_without_a_primary_key(
+        self, any_backend,
+    ):
+        """A legacy table with no unique id can hold the same id under two
+        tenants. The counter and its signature must still be read and
+        written per tenant, so each chain verifies on its own."""
+        Session = any_backend
+        with Session() as db:
+            db.execute(text(
+                "CREATE TABLE kya_invocations ("
+                "id BIGINT NOT NULL, tenant_id VARCHAR NOT NULL, "
+                "evidence_row_count INTEGER, "
+                "evidence_row_count_signature VARCHAR)"))
+            # The other tenant's row is stored first on purpose.
+            for tenant in (OTHER_TENANT, TENANT):
+                db.execute(text(
+                    "INSERT INTO kya_invocations (id, tenant_id) "
+                    "VALUES (7, :t)"), {"t": tenant})
+            ev.init_evidence_table(db)
+            db.commit()
+            ev.record_evidence(db, TENANT, 7, "prompt", {"c": 1})
+            ev.record_evidence(db, OTHER_TENANT, 7, "prompt", {"c": 2})
+            ev.record_evidence(db, TENANT, 7, "response", {"c": 3})
+            rows = {
+                r[0]: (r[1], r[2]) for r in db.execute(text(
+                    "SELECT tenant_id, evidence_row_count, "
+                    "evidence_row_count_signature FROM kya_invocations"
+                )).fetchall()
+            }
+            assert rows[TENANT][0] == 3
+            assert rows[OTHER_TENANT][0] == 2
+            assert rows[TENANT][1] and rows[OTHER_TENANT][1]
+            assert rows[TENANT][1] != rows[OTHER_TENANT][1]
+            for tenant, n in ((TENANT, 3), (OTHER_TENANT, 2)):
+                result = ev.verify_chain(db, tenant, 7)
+                assert result["valid"] is True, (tenant, result)
+                assert result["expected_count"] == n
+                assert result["expected_count_signature_verified"] is True
+
 
 # ── invocations id default on DuckDB starts after the existing rows ─
 

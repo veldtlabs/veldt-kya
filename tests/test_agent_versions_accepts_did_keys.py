@@ -47,10 +47,9 @@ DID_KEY = "did:key:z6Mkf7n4fvfVJJQs1WXy1HjvrdjxPPq16qhZjbRqscw89a25"
 DID_JWK = "did:jwk:" + ("e" * 170)
 
 _BACKENDS = {
-    "postgres": os.environ.get(
-        "KYA_TEST_POSTGRES_URL",
-        "postgresql+psycopg2://veldt:veldt_kya_2026@localhost:18432/veldt_kya_pending_test",
-    ),
+    # No default: an unset variable must not fall back to a shared cluster.
+    "postgres": os.environ.get("KYA_TEST_PG_URL") or os.environ.get(
+        "KYA_TEST_POSTGRES_URL", ""),
     "mysql": os.environ.get(
         "KYA_TEST_MYSQL_URL",
         "mysql+pymysql://root:kya_test_2026@localhost:13306/kya_test",
@@ -75,6 +74,11 @@ _REQUIRE_BACKENDS = os.environ.get("KYA_REQUIRE_BACKENDS", "").strip() in (
 
 
 def _engine(url):
+    if not url or "18432" in url:
+        msg = "backend not configured (set KYA_TEST_PG_URL to an isolated database)"
+        if _REQUIRE_BACKENDS and not url:
+            pytest.fail(msg + ", but KYA_REQUIRE_BACKENDS is set")
+        pytest.skip(msg)
     try:
         eng = create_engine(url)
         with eng.connect() as c:
