@@ -85,24 +85,27 @@ def test_sqlite_still_autoincrements_untouched() -> None:
         eng.dispose()
 
 
+def _refuse_shared_cluster(url: str) -> None:
+    """Never run schema-breaking tests against the developer's persistent
+    PostgreSQL cluster or its live database."""
+    if "18432" in url or url.rsplit("/", 1)[-1].split("?")[0] == "veldt_kya":
+        pytest.skip(
+            "refusing to run against the shared development cluster; "
+            "point KYA_TEST_PG_URL at an isolated test database"
+        )
+
 def _pg_engine():
     import os
 
-    url = os.environ.get(
-        "KYA_TEST_PG_URL",
-        # NOT the live `veldt_kya` database. This test drops the id
-        # DEFAULT and calls setval() on kya_invocations; run against a
-        # database taking real traffic it can mint duplicate ids, and
-        # kya_evidence.invocation_id has no uniqueness constraint, so
-        # two evidence chains merge under one id.
-        "postgresql+psycopg2://veldt:veldt_kya_2026@localhost:18432"
-        "/veldt_kya_pending_test",
-    )
-    if url.rsplit("/", 1)[-1] == "veldt_kya":
-        raise RuntimeError(
-            "refusing to run schema-drift tests against the live "
-            "`veldt_kya` database; point KYA_TEST_PG_URL at a test DB"
-        )
+    # No default: this test drops the id DEFAULT and calls setval() on
+    # kya_invocations; run against a database taking real traffic it can
+    # mint duplicate ids, and kya_evidence.invocation_id has no
+    # uniqueness constraint, so two evidence chains merge under one id.
+    url = os.environ.get("KYA_TEST_PG_URL") or os.environ.get(
+        "KYA_TEST_POSTGRES_URL", "")
+    if not url:
+        pytest.skip("KYA_TEST_PG_URL not set")
+    _refuse_shared_cluster(url)
     try:
         eng = create_engine(url, future=True)
         with eng.connect() as c:
@@ -128,6 +131,13 @@ def _drive_drift(eng):
     reconciler runs. Sabotaging the reconciler proved exactly that --
     three separate breakages went undetected.
     """
+    # Create the table first: on a fresh empty database nothing else has,
+    # and the drift can only be driven on a table that exists.
+    from kya.invocations import ensure_invocations_table
+
+    with Session(eng) as db:
+        ensure_invocations_table(db)
+        db.commit()
     with eng.begin() as c:
         c.execute(text("ALTER TABLE kya_invocations ALTER COLUMN id DROP DEFAULT"))
         c.execute(text("ALTER SEQUENCE kya_invocations_id_seq OWNED BY NONE"))

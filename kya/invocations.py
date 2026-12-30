@@ -404,6 +404,8 @@ def _migrate_agent_key_width(conn) -> None:
     import logging
 
     from sqlalchemy import inspect as _inspect
+
+    from ._portable import reflect_columns
     log = logging.getLogger(__name__)
     try:
         dialect = conn.engine.dialect.name
@@ -438,7 +440,7 @@ def _migrate_agent_key_width(conn) -> None:
                 # the dialects consistent.
                 if not insp.has_table(table, schema=schema):
                     continue
-                cols = {c["name"]: c for c in insp.get_columns(table, schema=schema)}
+                cols = {c["name"]: c for c in reflect_columns(conn, table, schema)}
                 existing = cols.get(column)
                 if existing is None:
                     continue   # Column doesn't exist — skip.
@@ -630,6 +632,8 @@ def _reconcile_invocations_id_default(conn) -> None:
     from sqlalchemy import inspect as _inspect
     from sqlalchemy import text as _text
 
+    from ._portable import reflect_columns
+
     log = _logging.getLogger(__name__)
     try:
         dialect = conn.engine.dialect.name
@@ -649,7 +653,7 @@ def _reconcile_invocations_id_default(conn) -> None:
         with _failsoft_step(conn):
             if not insp.has_table(table, schema=schema):
                 return
-            cols = {c["name"]: c for c in insp.get_columns(table, schema=schema)}
+            cols = {c["name"]: c for c in reflect_columns(conn, table, schema)}
             col = cols.get("id")
             if col is None:
                 return
@@ -671,11 +675,21 @@ def _reconcile_invocations_id_default(conn) -> None:
 
     try:
         with _failsoft_step(conn):
-            conn.execute(_text(f"CREATE SEQUENCE IF NOT EXISTS {seq}"))
             # Advance past existing rows before the DEFAULT goes live.
             current = conn.execute(
                 _text(f"SELECT COALESCE(MAX(id), 0) FROM {prefix}{table}")
             ).scalar() or 0
+            if dialect == "duckdb":
+                # DuckDB has no setval(): a sequence can only be placed
+                # by creating it. Nothing uses it until the DEFAULT below
+                # is attached (this column has none yet), so recreating
+                # it at max(id)+1 cannot disturb a consumer.
+                conn.execute(_text(f"DROP SEQUENCE IF EXISTS {seq}"))
+                conn.execute(_text(
+                    f"CREATE SEQUENCE {seq} START {int(current) + 1}"
+                ))
+            else:
+                conn.execute(_text(f"CREATE SEQUENCE IF NOT EXISTS {seq}"))
             if dialect == "postgresql":
                 conn.execute(
                     _text("SELECT setval(:s, :v, true)"),
@@ -720,6 +734,8 @@ def _reconcile_evidence_row_count_column(conn) -> None:
     import logging as _logging
 
     from sqlalchemy import inspect as _inspect
+
+    from ._portable import reflect_columns
     log = _logging.getLogger(__name__)
     try:
         dialect = conn.engine.dialect.name
@@ -737,7 +753,7 @@ def _reconcile_evidence_row_count_column(conn) -> None:
         with _failsoft_step(conn):
             if not insp.has_table(table, schema=schema):
                 return
-            cols = {c["name"] for c in insp.get_columns(table, schema=schema)}
+            cols = {c["name"] for c in reflect_columns(conn, table, schema)}
             if column in cols:
                 return  # Already present — no-op.
 
@@ -804,6 +820,8 @@ def _reconcile_evidence_row_count_signature_column(conn) -> None:
     import logging as _logging
 
     from sqlalchemy import inspect as _inspect
+
+    from ._portable import reflect_columns
     log = _logging.getLogger(__name__)
     try:
         dialect = conn.engine.dialect.name
@@ -826,7 +844,7 @@ def _reconcile_evidence_row_count_signature_column(conn) -> None:
         with _failsoft_step(conn):
             if not insp.has_table(table, schema=schema):
                 return
-            cols = {c["name"] for c in insp.get_columns(table, schema=schema)}
+            cols = {c["name"] for c in reflect_columns(conn, table, schema)}
             if column in cols:
                 # CRITICAL: return early. Backfill MUST run only on the
                 # fresh-ALTER path — running it on every ensure_*_tables

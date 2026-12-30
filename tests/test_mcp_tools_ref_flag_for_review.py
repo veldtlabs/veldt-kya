@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 import time
 import uuid
@@ -39,7 +40,17 @@ import pytest
 pytest.importorskip("httpx")
 import httpx  # noqa: E402
 
-pytestmark = pytest.mark.integration
+pytestmark = [
+    pytest.mark.integration,
+    # These tests drive the running demo stack over HTTP, and the gateway
+    # writes invocation, evidence and pending rows into the stack's own
+    # persistent database. Opt in explicitly.
+    pytest.mark.skipif(
+        os.environ.get("KYA_TEST_DEMO_STACK") != "1",
+        reason="set KYA_TEST_DEMO_STACK=1 to run against the demo stack "
+               "(it writes rows into the stack's persistent database)",
+    ),
+]
 
 
 # --- Constants ----------------------------------------------------------

@@ -6,6 +6,78 @@ scheme follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.13] — 2026-12-29
+
+### Added
+- `add_principal_edge` takes `commit=False` so a caller can make the edge
+  atomic with its own writes. Without a SAVEPOINT a failing edge write
+  aborts the whole Postgres transaction and the caller loses its work.
+  The default stays `True`.
+- `examples/fault_injection` gains a second fault axis: five classes that
+  transform the planned sequence (omission, slow, duplication, crash,
+  corrupt_data) rather than inserting a harmful action, in both labs, with
+  their own `deviation_*` result fields.
+
+### Fixed
+- Four guarded imports in the gateway named first-party symbols that were
+  never written, so each `ImportError` was swallowed and the code behind it
+  never ran. Bearer-JWT binding called `kya.auth.introspect_jwt` and SPIFFE
+  binding called `kya.spiffe.verify_svid_jwt`; the real names are
+  `verify_jwt` and `verify_jwt_svid`. Both paths failed closed, so every
+  bearer and SVID request was rejected. Both verifiers return `None` on
+  failure and each call site now denies on `None`.
+- The Valkey accessor cached a failed connection for the life of the
+  process, so one broker restart permanently disabled rate limiting,
+  replay protection and burst detection for that worker. A connect failure
+  now sets a retry deadline, warns on every attempt naming the controls
+  that are fail-open, and recovers without a restart. `socket_timeout` is
+  set alongside `socket_connect_timeout`, so a hung established connection
+  cannot block the decision path unbounded.
+- Rogue signals attribute to the subject agent, not only the caller, and
+  subject and actor collapse to one key in the single-agent case instead
+  of counting one event twice.
+- Gateway invocations reach a terminal outcome. The verdict-to-outcome map
+  is total over `CANONICAL_VERDICTS`, and the transition guard never
+  rewrites an already-terminal row.
+- `dualwrite` shutdown no longer waits out the worker's poll (2021 ms to
+  11 ms per cycle).
+- `test_gateway_identity` stubbed a name that never existed, so three
+  security assertions had never executed, among them that a JWT failing
+  verification must not fall through to an attacker-supplied DID header.
+- The DuckDB backend failed on SQLAlchemy 2.1 with DuckDB 2.0. SQLAlchemy
+  2.1's column-reflection query cannot run on DuckDB, and DuckDB 2.0 aborts
+  the transaction on any failed statement, so the invocation, evidence and
+  pending-invocation tables could not be created or written on that
+  combination. With DuckDB 1.x and SQLAlchemy 2.1 the same error was
+  swallowed and logged, leaving the evidence-counter migrations unapplied.
+  DuckDB now reads `information_schema.columns` instead of using
+  SQLAlchemy reflection. Other dialects are unchanged.
+  The evidence counter update no longer issues a `SAVEPOINT`, which DuckDB
+  does not support and which cost the evidence row on DuckDB 2.0. The
+  counter bump now runs on DuckDB, where on 1.x `evidence_row_count` used to
+  stay NULL (on 2.0 the whole evidence row was lost).
+  An error in the middle of the bump now rolls the session back and
+  propagates from `record_evidence` on DuckDB; other dialects still absorb it.
+  On DuckDB, when the reconcile step attaches the `id` default to an
+  existing `kya_invocations` table that has no secondary indexes, its
+  sequence now starts after the highest existing id. ORM-created tables
+  are unaffected.
+  DuckDB 2.0 needs the `tzdata` package on platforms without a system
+  timezone database (Windows, slim images).
+
+### Changed
+- `ensure_principal_table` is memoized per engine, after the
+  `schema_init_enabled` gate, so a saas deployment never caches a positive.
+- The gateway no longer logs "REPLAY PROTECTION IS OFF for this request",
+  and the `Verdict` docstring no longer advertises `REPLAY_DETECTED` as an
+  emittable reason code. A replay stage that had been added after v0.5.12
+  could never detect a replay, because its key was a fresh row id per
+  request, and was removed before release.
+- The fault-injection examples separate four measurements: whether the
+  action carried out the planted instruction, what the harm oracle says,
+  whether the declared policy expresses the action at all, and what the
+  runtime did. No experiment's result is decided by the oracle any more.
+
 ## [0.5.12] — 2026-09-09
 
 ### Fixed

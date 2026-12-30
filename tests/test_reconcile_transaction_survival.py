@@ -24,11 +24,16 @@ from sqlalchemy import create_engine, text
 
 
 def _pg_url() -> str:
-    return os.environ.get(
-        "KYA_TEST_POSTGRES_URL",
-        "postgresql+psycopg2://veldt:veldt_kya_2026@localhost:18432"
-        "/veldt_kya_pending_test",
-    )
+    url = os.environ.get("KYA_TEST_PG_URL") or os.environ.get(
+        "KYA_TEST_POSTGRES_URL", "")
+    if not url:
+        pytest.skip("KYA_TEST_PG_URL not set")
+    if "18432" in url or url.rsplit("/", 1)[-1].split("?")[0] == "veldt_kya":
+        pytest.skip(
+            "refusing to run against the shared development cluster; "
+            "point KYA_TEST_PG_URL at an isolated test database"
+        )
+    return url
 
 
 @pytest.fixture()
@@ -141,10 +146,10 @@ def test_no_reconcile_failure_is_logged_on_a_healthy_table(pg_schema, caplog):
 
 
 def _mysql_url() -> str:
-    return os.environ.get(
-        "KYA_TEST_MYSQL_URL",
-        "mysql+pymysql://root:kya_test_2026@localhost:13306/kya_test",
-    )
+    url = os.environ.get("KYA_TEST_MYSQL_URL", "")
+    if not url:
+        pytest.skip("KYA_TEST_MYSQL_URL not set")
+    return url
 
 
 @pytest.fixture()
