@@ -47,15 +47,16 @@ scheme follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The DuckDB backend failed on SQLAlchemy 2.1 with DuckDB 2.0. SQLAlchemy
   2.1's column-reflection query cannot run on DuckDB, and DuckDB 2.0 aborts
   the transaction on any failed statement, so the invocation, evidence and
-  pending-invocation tables could not be created or written. With DuckDB
-  1.x the same error was swallowed and logged, leaving the evidence-counter
-  migrations unapplied.
+  pending-invocation tables could not be created or written on that
+  combination. With DuckDB 1.x and SQLAlchemy 2.1 the same error was
+  swallowed and logged, leaving the evidence-counter migrations unapplied.
   DuckDB now reads `information_schema.columns` instead of using
   SQLAlchemy reflection. Other dialects are unchanged.
   The evidence counter update no longer issues a `SAVEPOINT`, which DuckDB
   does not support and which cost the evidence row on DuckDB 2.0. The
-  counter bump now runs on DuckDB, where `evidence_row_count` used to stay
-  NULL. An error in the middle of the bump now rolls the session back and
+  counter bump now runs on DuckDB, where on 1.x `evidence_row_count` used to
+  stay NULL (on 2.0 the whole evidence row was lost).
+  An error in the middle of the bump now rolls the session back and
   propagates from `record_evidence` on DuckDB; other dialects still absorb it.
   On DuckDB, when the reconcile step attaches the `id` default to an
   existing `kya_invocations` table that has no secondary indexes, its
