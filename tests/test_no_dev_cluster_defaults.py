@@ -7,6 +7,7 @@ drop tables in whatever database they are pointed at.
 from __future__ import annotations
 
 import pathlib
+import re
 
 _TESTS = pathlib.Path(__file__).resolve().parent
 
@@ -25,6 +26,13 @@ _ALLOWED = {
 _NEEDLES = ("18432", "15432", "13306", "veldt_kya_2026", "kya_test_2026")
 
 
+# The only accepted shape: a condition that tests a URL variable FOR the
+# port in order to refuse it. Everything else naming a needle is flagged,
+# whatever its comment says.
+_REFUSAL = re.compile(r'^\s*(if|elif|assert)\b[^=]*"18432" in [A-Za-z_]\w*')
+_OTHER_NEEDLES = tuple(n for n in _NEEDLES if n != "18432")
+
+
 def _scan(root: pathlib.Path) -> list[str]:
     offenders = []
     for path in sorted(root.rglob("*.py")):
@@ -34,8 +42,7 @@ def _scan(root: pathlib.Path) -> list[str]:
                 path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             if not any(n in line for n in _NEEDLES):
                 continue
-            # A check that REFUSES the port is the opposite of a default.
-            if '"18432" in' in line or "refus" in line.lower():
+            if _REFUSAL.match(line) and not any(n in line for n in _OTHER_NEEDLES):
                 continue
             offenders.append(f"{path.relative_to(root).as_posix()}:{lineno}")
     return offenders
@@ -54,6 +61,23 @@ def test_demo_stack_suites_are_opt_in():
                  "test_policy_decide.py"):
         src = (_TESTS / name).read_text(encoding="utf-8")
         assert "KYA_TEST_DEMO_STACK" in src, name
+
+
+def test_a_comment_cannot_exempt_a_planted_default(tmp_path):
+    lines = [
+        'X = "postgresql://u@localhost:18432/db"  # refuse nothing',
+        'X = "postgresql://u@localhost:15432/db"  # refuse nothing',
+        'X = "mysql://u@localhost:13306/db"  # refuse nothing',
+        'X = "veldt_kya_2026"  # refuse nothing',
+        'X = "kya_test_2026"  # refuse nothing',
+        'if "18432" in url or "15432" in url:  # refuse',
+    ]
+    for i, line in enumerate(lines):
+        (tmp_path / f"test_p{i}.py").write_text(line + "\n", encoding="utf-8")
+    assert len(_scan(tmp_path)) == len(lines)
+    (tmp_path / "ok.py").write_text(
+        'if "18432" in url:\n    pass\n', encoding="utf-8")
+    assert len(_scan(tmp_path)) == len(lines)
 
 
 def test_scan_finds_a_planted_default(tmp_path):
