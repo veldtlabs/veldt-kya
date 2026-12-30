@@ -865,24 +865,34 @@ class TestFailedBumpRollsBackOnDuckDB:
 @pytest.fixture
 def pg_conn():
     import os
+    import uuid
 
-    url = os.environ.get("KYA_TEST_POSTGRES_URL", "")
+    # Same variable the other PostgreSQL-backed suites read; the longer
+    # name stays as a fallback for local use.
+    url = os.environ.get("KYA_TEST_PG_URL") or os.environ.get(
+        "KYA_TEST_POSTGRES_URL", "")
     if not url:
-        pytest.skip("KYA_TEST_POSTGRES_URL not set")
+        pytest.skip("KYA_TEST_PG_URL not set")
     if "18432" in url or "veldt_kya" in url:
         pytest.skip("refusing to touch a shared development database")
     from sqlalchemy.engine import make_url
 
     base = make_url(url)
-    dbname = "duckt_reflect_test"
+    dbname = f"duckt_{uuid.uuid4().hex[:10]}_test"
     admin = create_engine(base.set(database="postgres"), isolation_level="AUTOCOMMIT")
     try:
         with admin.connect() as c:
-            c.execute(text(f"DROP DATABASE IF EXISTS {dbname}"))
             c.execute(text(f"CREATE DATABASE {dbname}"))
     except Exception as exc:  # noqa: BLE001
         admin.dispose()
-        pytest.skip(f"PostgreSQL not reachable: {type(exc).__name__}")
+        # A configured but unusable server must not turn into a silent
+        # pass: that is exactly how a mutation here would survive.
+        if os.environ.get("KYA_TEST_ALLOW_PG_UNREACHABLE") == "1":
+            pytest.skip(f"PostgreSQL not usable: {type(exc).__name__}")
+        pytest.fail(
+            f"PostgreSQL is configured but not usable ({type(exc).__name__}); "
+            "set KYA_TEST_ALLOW_PG_UNREACHABLE=1 to skip instead"
+        )
     eng = create_engine(base.set(database=dbname))
     try:
         with eng.connect() as conn:
@@ -950,3 +960,262 @@ class TestReleaseMetadata:
         assert "test_delegation_overrides" not in body
         assert "tests/test_did_web.py" in body
         assert "tests/test_hooks_snapshot.py" in body
+
+
+# ── file-backed DuckDB (the catalog is the file stem, not "memory") ──
+
+
+@pytest.fixture
+def duck_file(tmp_path):
+    engine = create_engine(f"duckdb:///{(tmp_path / 'kya_file_catalog.duckdb').as_posix()}")
+    rec = _Recorder(engine)
+    try:
+        yield engine, sessionmaker(bind=engine), rec
+    finally:
+        engine.dispose()
+
+
+class TestFileBackedDuckDB:
+    def test_catalog_is_not_memory(self, duck_file):
+        engine, _, _ = duck_file
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT current_database()")).scalar() == "kya_file_catalog"
+
+    def test_reflect_columns_on_a_file_database(self, duck_file):
+        engine, _, _ = duck_file
+        with engine.connect() as conn:
+            conn.execute(text(_REFLECT_DDL))
+            assert [c["name"] for c in reflect_columns(conn, "refl_t")] == _REFLECT_NAMES
+            assert reflect_columns(conn, "no_such_table") == []
+
+    def test_evidence_write_counter_and_chain(self, duck_file, caplog):
+        _, Session, rec = duck_file
+        caplog.set_level(logging.DEBUG)
+        with Session() as db:
+            _fresh_stack(db)
+            inv = _new_invocation(db)
+            ev.record_evidence(db, TENANT, inv, "prompt", {"c": 1}, role="user")
+            ev.record_evidence(db, TENANT, inv, "response", {"c": 2})
+        with Session() as other:
+            assert _evidence_count(other, inv) == 3
+            count, sig = _counter(other, inv)
+            assert count == 3 and sig
+            result = ev.verify_chain(other, TENANT, inv)
+            assert result["valid"] is True, result
+            assert result["expected_count"] == 3
+        assert _offending_records(caplog) == []
+        assert rec.matching(*_FORBIDDEN_REFLECTION_SQL) == []
+        assert _savepoints(rec) == []
+
+    def test_legacy_table_preflight_on_a_file_database(self, duck_file):
+        _, Session, _ = duck_file
+        with Session() as db:
+            db.execute(text(
+                "CREATE TABLE kya_invocations ("
+                "id BIGINT PRIMARY KEY, tenant_id VARCHAR NOT NULL)"))
+            db.execute(text(
+                "INSERT INTO kya_invocations (id, tenant_id) VALUES (1, :t)"),
+                {"t": TENANT})
+            ev.init_evidence_table(db)
+            db.commit()
+            assert ev._counter_columns_present(db) is False
+        with Session() as db:
+            ev.record_evidence(db, TENANT, 1, "prompt", {"c": 1})
+        with Session() as other:
+            assert _evidence_count(other, 1) == 2
+
+
+# ── a failure on the SECOND bump (genesis already succeeded) ────────
+
+
+class TestSecondBumpFailure:
+    def test_only_the_non_genesis_bump_fails(self, duck, monkeypatch):
+        _, Session, _ = duck
+        real = ev._bump_counter_and_resign
+        calls = {"n": 0}
+
+        def flaky(db, *a, **k):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                db.execute(text("SELECT * FROM no_such_table_second_bump"))
+            return real(db, *a, **k)
+
+        with Session() as db:
+            _fresh_stack(db)
+            inv = _new_invocation(db)
+            monkeypatch.setattr(ev, "_bump_counter_and_resign", flaky)
+            with pytest.raises(Exception):
+                ev.record_evidence(db, TENANT, inv, "prompt", {"a": 1})
+            assert calls["n"] == 2
+            # genesis was committed before the failing bump
+            assert _evidence_count(db, inv) == 1
+            assert _counter(db, inv)[0] == 1
+            # the session is usable and the next write chains correctly
+            ev.record_evidence(db, TENANT, inv, "prompt", {"a": 2})
+            assert _evidence_count(db, inv) == 2
+            assert _counter(db, inv)[0] == 2
+            assert ev.verify_chain(db, TENANT, inv)["valid"] is True
+
+    def test_swallowing_caller_after_a_second_bump_failure(self, duck, monkeypatch):
+        _, Session, _ = duck
+        real = ev._bump_counter_and_resign
+        calls = {"n": 0}
+
+        def flaky(db, *a, **k):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                db.execute(text("SELECT * FROM no_such_table_second_bump"))
+            return real(db, *a, **k)
+
+        with Session() as db:
+            _fresh_stack(db)
+            inv = _new_invocation(db)
+            monkeypatch.setattr(ev, "_bump_counter_and_resign", flaky)
+            try:
+                ev.record_evidence(db, TENANT, inv, "prompt", {"a": 1})
+            except Exception:  # noqa: BLE001 - the pattern under test
+                pass
+            second = record_invocation(
+                db, tenant_id=TENANT, agent_key="agent-b", mode="hybrid",
+                outcome="success",
+            )
+            db.commit()
+            assert int(second) > inv
+
+
+# ── reflection failures are not swallowed on other dialects ─────────
+
+
+class TestReflectionErrorsPropagate:
+    def test_non_duckdb_failure_is_raised(self, monkeypatch):
+        import sqlalchemy
+
+        def broken(*a, **k):
+            raise RuntimeError("reflection unavailable")
+
+        monkeypatch.setattr(sqlalchemy, "inspect", broken)
+        eng = create_engine("sqlite:///:memory:")
+        try:
+            with eng.connect() as conn:
+                with pytest.raises(RuntimeError, match="reflection unavailable"):
+                    reflect_columns(conn, "anything")
+        finally:
+            eng.dispose()
+
+    def test_non_duckdb_missing_table_is_the_inspectors_own_answer(self):
+        eng = create_engine("sqlite:///:memory:")
+        try:
+            with eng.connect() as conn:
+                # whatever the Inspector does, reflect_columns does the same
+                try:
+                    expected = inspect(conn).get_columns("nope")
+                except Exception as exc:  # noqa: BLE001
+                    with pytest.raises(type(exc)):
+                        reflect_columns(conn, "nope")
+                else:
+                    assert reflect_columns(conn, "nope") == expected
+        finally:
+            eng.dispose()
+
+
+# ── tenant isolation of the counter bump ────────────────────────────
+
+OTHER_TENANT = "99999999-2222-3333-4444-555555555d0c"
+
+
+@pytest.fixture(params=["duckdb", "sqlite"])
+def any_backend(request):
+    engine = create_engine(
+        "duckdb:///:memory:" if request.param == "duckdb" else "sqlite:///:memory:")
+    try:
+        yield sessionmaker(bind=engine)
+    finally:
+        engine.dispose()
+
+
+class TestCounterBumpIsTenantScoped:
+    def test_other_tenant_cannot_move_this_tenants_counter(self, any_backend):
+        Session = any_backend
+        with Session() as db:
+            _fresh_stack(db)
+            inv = _new_invocation(db)
+            ev.record_evidence(db, TENANT, inv, "prompt", {"c": 1}, role="user")
+            before = _counter(db, inv)
+            assert before[0] == 2 and before[1]
+            # A different tenant writes evidence naming the same invocation id.
+            ev.record_evidence(db, OTHER_TENANT, inv, "prompt", {"c": 9})
+            assert _counter(db, inv) == before, "foreign tenant moved the counter"
+            result = ev.verify_chain(db, TENANT, inv)
+            assert result["valid"] is True, result
+            assert result["expected_count"] == 2
+
+
+# ── invocations id default on DuckDB starts after the existing rows ─
+
+
+class TestInvocationsIdSequenceOnDuckDB:
+    @staticmethod
+    def _bare_table(db, ids):
+        """A pre-default table: no secondary indexes, so DuckDB can attach
+        the default."""
+        db.execute(text(
+            "CREATE TABLE kya_invocations ("
+            "id BIGINT NOT NULL, tenant_id VARCHAR NOT NULL)"))
+        for i in ids:
+            db.execute(text(
+                "INSERT INTO kya_invocations (id, tenant_id) VALUES (:i, :t)"),
+                {"i": i, "t": TENANT})
+        db.commit()
+
+    @staticmethod
+    def _next_id(db):
+        db.execute(text(
+            "INSERT INTO kya_invocations (tenant_id) VALUES (:t)"), {"t": TENANT})
+        db.commit()
+        return db.execute(text(
+            "SELECT MAX(id) FROM kya_invocations")).scalar()
+
+    @pytest.mark.parametrize(
+        "existing,expected",
+        [((1, 2, 3), 4), ((), 1), ((1, 5, 9), 10)],
+        ids=["contiguous", "empty", "gap"],
+    )
+    def test_server_assigned_id_follows_the_highest_existing(
+        self, duck, caplog, existing, expected,
+    ):
+        _, Session, _ = duck
+        caplog.set_level(logging.DEBUG)
+        with Session() as db:
+            self._bare_table(db, existing)
+            ensure_invocations_table(db)
+            db.commit()
+            assert self._next_id(db) == expected
+        assert _offending_records(caplog) == []
+
+    def test_second_call_is_idempotent(self, duck):
+        _, Session, _ = duck
+        with Session() as db:
+            self._bare_table(db, (1, 2, 3))
+            ensure_invocations_table(db)
+            db.commit()
+            assert self._next_id(db) == 4
+            ensure_invocations_table(db)  # must not move the sequence back
+            db.commit()
+            assert self._next_id(db) == 5
+            ids = [r[0] for r in db.execute(text(
+                "SELECT id FROM kya_invocations ORDER BY id")).fetchall()]
+            assert ids == [1, 2, 3, 4, 5]
+
+    def test_indexed_table_keeps_orm_writes_working(self, duck):
+        """With the standard indexes the default is deliberately skipped;
+        ORM inserts supply their own ids and must keep working."""
+        _, Session, _ = duck
+        with Session() as db:
+            ensure_invocations_table(db)
+            db.commit()
+            first = _new_invocation(db)
+            second = _new_invocation(db)
+            assert second > first
+            ensure_invocations_table(db)
+            db.commit()
+            assert _new_invocation(db) > second
