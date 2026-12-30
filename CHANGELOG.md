@@ -44,23 +44,25 @@ scheme follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `test_gateway_identity` stubbed a name that never existed, so three
   security assertions had never executed, among them that a JWT failing
   verification must not fall through to an attacker-supplied DID header.
-- The DuckDB backend failed on SQLAlchemy 2.1 and DuckDB 2.0. SQLAlchemy
+- The DuckDB backend failed on SQLAlchemy 2.1 with DuckDB 2.0. SQLAlchemy
   2.1's column-reflection query cannot run on DuckDB, and DuckDB 2.0 aborts
   the transaction on any failed statement, so the invocation, evidence and
-  pending-invocation tables could not be created or written. On DuckDB 1.x
-  with SQLAlchemy 2.1 the same error was swallowed and logged, which left
-  the evidence-counter migrations silently unapplied. DuckDB now reads
-  `information_schema.columns` instead of using SQLAlchemy reflection, and
-  the evidence counter update no longer issues a `SAVEPOINT`, which DuckDB
+  pending-invocation tables could not be created or written. With DuckDB
+  1.x the same error was swallowed and logged, leaving the evidence-counter
+  migrations unapplied.
+  DuckDB now reads `information_schema.columns` instead of using
+  SQLAlchemy reflection. Other dialects are unchanged.
+  The evidence counter update no longer issues a `SAVEPOINT`, which DuckDB
   does not support and which cost the evidence row on DuckDB 2.0. The
-  evidence counter bump now runs on DuckDB (it never did before, so
-  `evidence_row_count` stayed NULL there); an error in the middle of the
-  bump now propagates from `record_evidence` on DuckDB and rolls the
-  session back, where other dialects still absorb it. Other dialects are
-  unchanged. On DuckDB the `kya_invocations.id` sequence now starts after
-  the highest existing id, so a server-side insert no longer collides with
-  rows already present. DuckDB 2.0 needs the `tzdata` package on platforms without a
-  system timezone database (Windows, slim images).
+  counter bump now runs on DuckDB, where `evidence_row_count` used to stay
+  NULL. An error in the middle of the bump now rolls the session back and
+  propagates from `record_evidence` on DuckDB; other dialects still absorb it.
+  On DuckDB, when the reconcile step attaches the `id` default to an
+  existing `kya_invocations` table that has no secondary indexes, its
+  sequence now starts after the highest existing id. ORM-created tables
+  are unaffected.
+  DuckDB 2.0 needs the `tzdata` package on platforms without a system
+  timezone database (Windows, slim images).
 
 ### Changed
 - `ensure_principal_table` is memoized per engine, after the
