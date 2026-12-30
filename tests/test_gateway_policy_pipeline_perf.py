@@ -187,13 +187,14 @@ def test_perf_tool_arguments_plumbing_non_regression(monkeypatch):
     "let's serialize this JSON" or "let's deep-copy" refactor lands
     with an obvious perf red flag.
 
-    Delta ceiling:
+    Delta ceilings, asserted on paired deltas over several rounds:
         p50 delta < 0.5 ms
-        p99 delta < 1.0 ms
+        p95 delta < 1.0 ms
 
     Measured with 10 keys × ~20 char values (a realistic Bash / HTTP-
     fetch tool call). Compares baseline (no args) vs same call with
-    args in a tight loop — 100 iterations each after warm-up.
+    args in a tight loop — 5 rounds of 300 paired samples each, after
+    warm-up.
     """
     counter = _CountingCompute(sleep_seconds=0.0)
     monkeypatch.setattr(

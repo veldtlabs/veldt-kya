@@ -675,11 +675,21 @@ def _reconcile_invocations_id_default(conn) -> None:
 
     try:
         with _failsoft_step(conn):
-            conn.execute(_text(f"CREATE SEQUENCE IF NOT EXISTS {seq}"))
             # Advance past existing rows before the DEFAULT goes live.
             current = conn.execute(
                 _text(f"SELECT COALESCE(MAX(id), 0) FROM {prefix}{table}")
             ).scalar() or 0
+            if dialect == "duckdb":
+                # DuckDB has no setval(): a sequence can only be placed
+                # by creating it. Nothing uses it until the DEFAULT below
+                # is attached (this column has none yet), so recreating
+                # it at max(id)+1 cannot disturb a consumer.
+                conn.execute(_text(f"DROP SEQUENCE IF EXISTS {seq}"))
+                conn.execute(_text(
+                    f"CREATE SEQUENCE {seq} START {int(current) + 1}"
+                ))
+            else:
+                conn.execute(_text(f"CREATE SEQUENCE IF NOT EXISTS {seq}"))
             if dialect == "postgresql":
                 conn.execute(
                     _text("SELECT setval(:s, :v, true)"),

@@ -57,7 +57,9 @@ scheme follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `evidence_row_count` stayed NULL there); an error in the middle of the
   bump now propagates from `record_evidence` on DuckDB and rolls the
   session back, where other dialects still absorb it. Other dialects are
-  unchanged. DuckDB 2.0 needs the `tzdata` package on platforms without a
+  unchanged. On DuckDB the `kya_invocations.id` sequence now starts after
+  the highest existing id, so a server-side insert no longer collides with
+  rows already present. DuckDB 2.0 needs the `tzdata` package on platforms without a
   system timezone database (Windows, slim images).
 
 ### Changed
