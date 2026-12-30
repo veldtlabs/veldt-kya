@@ -146,10 +146,10 @@ def test_no_reconcile_failure_is_logged_on_a_healthy_table(pg_schema, caplog):
 
 
 def _mysql_url() -> str:
-    return os.environ.get(
-        "KYA_TEST_MYSQL_URL",
-        "mysql+pymysql://root:kya_test_2026@localhost:13306/kya_test",
-    )
+    url = os.environ.get("KYA_TEST_MYSQL_URL", "")
+    if not url:
+        pytest.skip("KYA_TEST_MYSQL_URL not set")
+    return url
 
 
 @pytest.fixture()

@@ -131,6 +131,13 @@ def _drive_drift(eng):
     reconciler runs. Sabotaging the reconciler proved exactly that --
     three separate breakages went undetected.
     """
+    # Create the table first: on a fresh empty database nothing else has,
+    # and the drift can only be driven on a table that exists.
+    from kya.invocations import ensure_invocations_table
+
+    with Session(eng) as db:
+        ensure_invocations_table(db)
+        db.commit()
     with eng.begin() as c:
         c.execute(text("ALTER TABLE kya_invocations ALTER COLUMN id DROP DEFAULT"))
         c.execute(text("ALTER SEQUENCE kya_invocations_id_seq OWNED BY NONE"))

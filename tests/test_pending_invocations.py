@@ -61,17 +61,22 @@ try:
 except ImportError:
     pass
 
-_PG_URL = os.environ.get(
-    "KYA_TEST_POSTGRES_URL",
-    "postgresql+psycopg2://veldt:veldt_kya_2026@localhost:15432/veldt_kya_pending_test",
-)
-try:
-    _pg_probe = create_engine(_PG_URL)
-    with _pg_probe.connect() as _c:
-        _c.execute(_sql("SELECT 1"))
-    _DIALECTS.append(("postgresql", _PG_URL))
-except (OperationalError, Exception):
-    pass
+# No default: this file creates and drops tables in the database it is
+# given, so an unset variable must mean "skip PostgreSQL", never "use
+# whatever is listening locally".
+_PG_URL = os.environ.get("KYA_TEST_PG_URL") or os.environ.get(
+    "KYA_TEST_POSTGRES_URL", "")
+if _PG_URL and ("18432" in _PG_URL
+                or _PG_URL.rsplit("/", 1)[-1].split("?")[0] == "veldt_kya"):
+    _PG_URL = ""  # refuse the shared development database
+if _PG_URL:
+    try:
+        _pg_probe = create_engine(_PG_URL)
+        with _pg_probe.connect() as _c:
+            _c.execute(_sql("SELECT 1"))
+        _DIALECTS.append(("postgresql", _PG_URL))
+    except (OperationalError, Exception):
+        pass
 
 _MYSQL_URL = os.environ.get("KYA_TEST_MYSQL_URL", "")
 if _MYSQL_URL:
